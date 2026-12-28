@@ -29,11 +29,15 @@ Private Declare Function ReadFile Lib "kernel32" (ByVal hFile As Long, ByVal lpB
 Private Declare Function SetFilePointerEx Lib "kernel32" (ByVal hFile As Long, ByVal liDistanceToMove As Currency, ByVal lpNewFilePointer As Long, ByVal dwMoveMethod As Long) As Long
 Private Declare Function GetFileSizeEx Lib "kernel32" (ByVal hFile As Long, lpFileSize As Currency) As Long
 Private Declare Function CloseHandle Lib "kernel32" (ByVal hObject As Long) As Long
+Private Declare Sub CopyMemory Lib "kernel32" Alias "RtlMoveMemory" (Destination As Any, Source As Any, ByVal Length As Long)
 
 Private m_Handle As Long
 Private m_Path As String
 Private m_Size As Currency
 Private m_LastError As Long
+Private m_InMemory As Boolean     'no file: the boot image of an ISO, in m_Data
+Private m_Data() As Byte
+Private m_Cd As CdImage           'no plain file: the image of a CD (WORKPLAN T6.3)
 
 Private Sub Class_Initialize()
   m_Handle = INVALID_HANDLE_VALUE
@@ -44,8 +48,28 @@ Private Sub Class_Terminate()
 End Sub
 
 Public Property Get IsOpen() As Boolean
-  IsOpen = (m_Handle <> INVALID_HANDLE_VALUE)
+  IsOpen = ((m_Handle <> INVALID_HANDLE_VALUE) Or m_InMemory Or Not (m_Cd Is Nothing))
 End Property
+
+Public Property Get InMemory() As Boolean
+  InMemory = m_InMemory
+End Property
+
+'Bytes instead of a file.
+Friend Sub OpenBytes(b() As Byte)
+  CloseFile
+  m_Data = b
+  m_InMemory = True
+  m_Size = (UBound(b) + 1)
+End Sub
+
+'A CD image that is open, read as an ISO of it would be.
+Friend Sub OpenCd(Cd As CdImage, ByVal FilePath As String)
+  CloseFile
+  Set m_Cd = Cd
+  m_Path = FilePath
+  m_Size = Cd.Size
+End Sub
 
 Public Property Get Path() As String
   Path = m_Path
@@ -85,6 +109,9 @@ Public Sub CloseFile()
   m_Handle = INVALID_HANDLE_VALUE
   m_Path = ""
   m_Size = 0
+  m_InMemory = False
+  Erase m_Data
+  Set m_Cd = Nothing
 End Sub
 
 'Reads Count bytes from Position into Buffer, which must already hold (Offset + Count) bytes from index 0.
@@ -96,10 +123,16 @@ Public Function ReadInto(ByVal Position As Currency, ByVal Count As Long, Buffer
     ReadInto = True
     Exit Function
   End If
-  If m_Handle = INVALID_HANDLE_VALUE Then
+  If Not IsOpen Then
     m_LastError = ERROR_INVALID_HANDLE
   ElseIf (Position < 0) Or (Count < 0) Or ((Position + Count) > m_Size) Then
     m_LastError = ERROR_HANDLE_EOF
+  ElseIf m_InMemory Then
+    CopyMemory Buffer(Offset), m_Data(CLng(Position)), Count
+    ReadInto = True
+  ElseIf Not (m_Cd Is Nothing) Then
+    ReadInto = m_Cd.ReadInto(Position, Count, Buffer, Offset)
+    m_LastError = m_Cd.LastError
   ElseIf SetFilePointerEx(m_Handle, (Position / 10000@), 0&, FILE_BEGIN) = 0 Then
     m_LastError = Err.LastDllError
   ElseIf ReadFile(m_Handle, VarPtr(Buffer(Offset)), Count, got, 0&) = 0 Then

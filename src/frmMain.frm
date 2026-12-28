@@ -591,6 +591,9 @@ Private Const COL_STATE As Long = 3
 
 Private m_Image As IsoImage       'the open image, or Nothing
 Private m_BootWhich As Long       'the menu is for: BOOT_BIOS or BOOT_UEFI
+Private m_Outer As IsoImage       'the ISO, while m_Image is its boot image (WORKPLAN T6.2); else Nothing
+Private m_InnerWhich As Long      'which one: BOOT_BIOS or BOOT_UEFI
+Private m_OuterFolder As Long
 Private m_Folder As Long          'the folder shown in the list (a node of the image)
 Private m_Rows() As Long          'the nodes in the list, in its order
 Private m_RowCount As Long
@@ -644,6 +647,9 @@ Private Const MENU_SECTORS As Long = 16
 Private Const MENU_COPYHEX As Long = 17
 Private Const MENU_COPYTEXT As Long = 18
 Private Const MENU_PASTE As Long = 19
+Private Const MENU_BOOTEDIT As Long = 20
+Private Const MENU_AUDIO As Long = 21
+Private Const MENU_NEWFLOPPY As Long = 10000   'and the size in KiB
 
 Private Const COPY_MAX_BYTES As Long = 1048576
 
@@ -710,13 +716,13 @@ End Sub
 Private Sub cmdOpen_Click()
   Dim s As String
   If m_Busy Then Exit Sub
-  s = BrowseOpenFile(Me.hWnd, "Open an ISO image")
+  s = BrowseOpenFile(Me.hWnd, "Open an image", "ISO, CD and floppy images (*.iso;*.cue;*.bin;*.ccd;*.nrg;*.img;*.ima)|*.iso;*.cue;*.bin;*.ccd;*.nrg;*.img;*.ima")
   If Len(s) > 0 Then OpenPath s
 End Sub
 
 'Opens an image. When that fails, the one that was open stays open.
 Private Sub OpenPath(ByVal Path As String)
-  Dim img As IsoImage, ok As Boolean, f As frmAsk, i As Long
+  Dim img As IsoImage, ok As Boolean, f As frmAsk, i As Long, audio As Boolean
   If Not MayDiscard() Then Exit Sub
   Status1.Text = ("Reading " & Path & "...")
   Screen.MousePointer = vbHourglass
@@ -729,8 +735,14 @@ Private Sub OpenPath(ByVal Path As String)
     f.AddLine Path
     f.AddLine ""
     f.AddLine img.ErrText
-    Call f.Ask(Me, "The image could not be opened", "OK")
+    If Not (img.Cd Is Nothing) Then audio = (img.Cd.AudioCount > 0)
+    If audio Then
+      audio = (f.Ask(Me, "No files to show", "Export the audio tracks...|Cancel") = 1)
+    Else
+      Call f.Ask(Me, "The image could not be opened", "OK")
+    End If
     Unload f
+    If audio Then ExportAudio img.Cd
     Exit Sub
   End If
   Set m_Image = img
@@ -757,20 +769,31 @@ Private Sub cmdNew_Click()
   NewMenu False
   m_Menu.MenuAdd "Empty image" & vbTab & "  Ctrl+N", MENU_NEWEMPTY
   m_Menu.MenuAdd "From a folder...", MENU_NEWFROM
+  m_Menu.MenuAddSeparator
+  m_Menu.MenuAdd "Floppy disk, 1.44 MB", (MENU_NEWFLOPPY + 1440)
+  m_Menu.MenuAdd "Floppy disk, 2.88 MB", (MENU_NEWFLOPPY + 2880)
+  m_Menu.MenuAdd "Floppy disk, 1.2 MB", (MENU_NEWFLOPPY + 1200)
+  m_Menu.MenuAdd "Floppy disk, 720 KB", (MENU_NEWFLOPPY + 720)
+  m_Menu.MenuAdd "Floppy disk, 360 KB", (MENU_NEWFLOPPY + 360)
   m_Menu.MenuShow Me
 End Sub
 
 'An image that is in no file until it is saved.
-Private Sub NewImage(ByVal Label As String)
+Private Sub NewImage(ByVal Label As String, Optional ByVal FloppyKib As Long = 0)
   Dim img As IsoImage
   Set img = New IsoImage
-  img.MakeNew Label
+  If FloppyKib > 0 Then img.MakeNewFloppy FloppyKib Else img.MakeNew Label
   Set m_Image = img
   m_Folder = 0
   ShowImage
   treFolders.SetRoot 0
   ShowFolder 0
   Status1.Text = "A new image. Add files and folders, then save it."
+End Sub
+
+Private Sub NewFloppy(ByVal Kib As Long)
+  If m_Busy Then Exit Sub
+  If MayDiscard() Then NewImage "", Kib
 End Sub
 
 Private Sub NewEmpty()
@@ -798,6 +821,10 @@ Private Function MayDiscard() As Boolean
   Dim f As frmAsk
   MayDiscard = True
   If m_Image Is Nothing Then Exit Function
+  If Not (m_Outer Is Nothing) Then
+    MayDiscard = LeaveBoot()
+    If Not MayDiscard Then Exit Function
+  End If
   If Not (m_Image.Unsaved Or HasBytes()) Then Exit Function
   Set f = New frmAsk
   f.AddLine m_Image.Title
@@ -805,7 +832,7 @@ Private Function MayDiscard() As Boolean
   Select Case f.Ask(Me, "Save the changes?", "Save|Don't save|Cancel")
     Case 1
       Unload f
-      MayDiscard = SaveImage(m_Image.Path)
+      MayDiscard = SaveImage(IIf(m_Image.Cd Is Nothing, m_Image.Path, ""))
       Exit Function
     Case 2
     Case Else
@@ -816,12 +843,23 @@ End Function
 
 Private Sub cmdSave_Click()
   If Not CanSave() Then Exit Sub
-  Call SaveImage(m_Image.Path)
+  If Not (m_Outer Is Nothing) Then
+    Call PutBack
+  ElseIf m_Image.Cd Is Nothing Then
+    Call SaveImage(m_Image.Path)
+  Else
+    'The image of a CD is only read: its files and changes are saved as an ISO.
+    Call SaveImage("")
+  End If
 End Sub
 
 Private Sub cmdSaveAs_Click()
   Dim s As String
   If Not CanSave() Then Exit Sub
+  If Not (m_Outer Is Nothing) Then
+    Call LeaveBoot
+    Exit Sub
+  End If
   s = AskTarget()
   If Len(s) > 0 Then Call SaveImage(s)
 End Sub
@@ -835,9 +873,16 @@ Private Function AskTarget() As String
       If (InStr("\/:*?""<>|", Mid$(s, i, 1)) > 0) Or ((AscW(Mid$(s, i, 1)) >= 0) And (AscW(Mid$(s, i, 1)) < 32)) Then Mid$(s, i, 1) = "_"
     Next i
     If Len(s) = 0 Then s = NEW_LABEL
+    s = (s & IIf(m_Image.IsFat, ".img", ".iso"))
+  ElseIf Not (m_Image.Cd Is Nothing) Then
+    If InStrRev(s, ".") > InStrRev(s, "\") Then s = Left$(s, (InStrRev(s, ".") - 1))
     s = (s & ".iso")
   End If
-  AskTarget = BrowseSaveFile(Me.hWnd, "Save the image as", s)
+  If m_Image.IsFat Then
+    AskTarget = BrowseSaveFile(Me.hWnd, "Save the image as", s, "Floppy images (*.img;*.ima)|*.img;*.ima", "img")
+  Else
+    AskTarget = BrowseSaveFile(Me.hWnd, "Save the image as", s)
+  End If
 End Function
 
 'Saves to Target and opens what was saved. True when it is saved.
@@ -847,6 +892,12 @@ Private Function SaveImage(ByVal Target As String) As Boolean
   If Len(Target) = 0 Then Exit Function
   folder = m_Image.NodePath(m_Folder)
   Do
+    If Not (m_Image.Cd Is Nothing) Then
+      If m_Image.Cd.Uses(Target) Then
+        TellProblem Target, "This file is a part of the CD image that is open. ISOEditor saves CD images as ISO images: choose another name.", "The image was not saved"
+        Exit Function
+      End If
+    End If
     m_Busy = True
     Set f = New frmSave
     If HasBytes() Then f.SaveTo Me, m_Image, Target, m_Reader Else f.SaveTo Me, m_Image, Target
@@ -907,30 +958,43 @@ End Sub
 'The Image panel, and what can be used now.
 Private Sub ShowImage()
   Dim open2 As Boolean, medium As String, capacity As Currency, share As Double, color As Long, s As String
-  Dim size As Currency
+  Dim size As Currency, iso As Boolean, most As Long
   open2 = Not (m_Image Is Nothing)
+  If open2 Then iso = Not m_Image.IsFat
   cmdExtract.Enabled = open2
   cmdAdd.Enabled = open2
   cmdNewFolder.Enabled = open2
   cmdSaveAs.Enabled = open2
-  cmdCopyBoot.Enabled = open2
-  cmdBoot(0).Enabled = open2
-  cmdBoot(1).Enabled = open2
-  cmdUefi.Enabled = open2
+  cmdCopyBoot.Enabled = iso
+  cmdBoot(0).Enabled = iso
+  cmdBoot(1).Enabled = iso
+  cmdUefi.Enabled = iso
+  cmdSave.Caption = IIf(m_Outer Is Nothing, "Save", "Put it back")
+  cmdSaveAs.Caption = IIf(m_Outer Is Nothing, "Save as...", "Back to the ISO")
   ShowUnsaved
   barSize.Visible = open2
   If open2 Then
     lblFile.Caption = lblFile.FitText(Mid$(m_Image.Title, (InStrRev(m_Image.Title, "\") + 1)))
-    If txtLabel.Text <> m_Image.Label Then
-      m_LabelByCode = True
-      txtLabel.MaxLength = IIf(Len(m_Image.Label) > MAX_LABEL, Len(m_Image.Label), MAX_LABEL)
-      txtLabel.Text = m_Image.Label
-      m_LabelByCode = False
-    End If
+    m_LabelByCode = True
+    most = IIf(iso, MAX_LABEL, FAT_LABEL_CHARS)
+    If m_Image.FirstLabelLength > most Then most = m_Image.FirstLabelLength
+    If Len(m_Image.Label) > most Then most = Len(m_Image.Label)
+    txtLabel.MaxLength = most
+    If txtLabel.Text <> m_Image.Label Then txtLabel.Text = m_Image.Label
+    m_LabelByCode = False
     lblSystems.Caption = lblSystems.FitText(m_Image.SystemsText)
     lblCounts.Caption = (NumText(m_Image.FileCount) & IIf(m_Image.FileCount = 1, " file, ", " files, ") & NumText(m_Image.FolderCount) & IIf(m_Image.FolderCount = 1, " folder", " folders"))
-    size = m_Image.NewSize
-    MediumFor size, medium, capacity
+    If Not (m_Image.Cd Is Nothing) Then
+      If m_Image.Cd.AudioCount > 0 Then lblCounts.Caption = (lblCounts.Caption & ", " & CStr(m_Image.Cd.AudioCount) & IIf(m_Image.Cd.AudioCount = 1, " audio track", " audio tracks"))
+    End If
+    If iso Then
+      size = m_Image.NewSize
+      MediumFor size, medium, capacity
+    Else
+      size = m_Image.FatUsed
+      capacity = m_Image.FatCapacity
+      medium = IIf(size > capacity, "Too much for this disk", (SizeText(capacity - size) & " free"))
+    End If
     share = (size / capacity)
     color = LoadColor(share)
     lblSize.Caption = (IIf((m_Image.Unsaved Or m_Image.IsNew), "About ", "") & SizeText(size) & " of " & SizeText(capacity))
@@ -944,7 +1008,7 @@ Private Sub ShowImage()
   Else
     lblFile.Caption = ""
     lblHint.Caption = ""
-    lstFiles.EmptyText = "Open an ISO image, or make a new one."
+    lstFiles.EmptyText = "Open an ISO, CD or floppy image, or make a new one."
   End If
   ShowBoot
   lblLabel.Visible = open2
@@ -962,6 +1026,17 @@ Private Sub ShowBoot()
   Next i
   linBoot.Visible = open2
   If Not open2 Then Exit Sub
+  If m_Image.IsFat Then
+    lblBoot(0).Caption = "Boot"
+    If m_Outer Is Nothing Then
+      lblBoot(1).Caption = "The boot sector stays as it is"
+      lblBoot(1).ForeColor = COLOR_TEXT_DISABLED
+    Else
+      lblBoot(1).Caption = ("Inside the " & BootName(m_InnerWhich) & " boot image")
+      lblBoot(1).ForeColor = COLOR_GREEN
+    End If
+    Exit Sub
+  End If
   m_Image.GetBoot b
   lblBoot(0).Caption = "BIOS"
   lblBoot(3).Caption = "UEFI"
@@ -991,11 +1066,121 @@ Private Sub cmdBoot_Click(Index As Integer)
   m_Menu.MenuAdd "Use a boot image file...", MENU_BOOTFILE
   If FindEntry(b, m_BootWhich) >= 0 Then
     m_Menu.MenuAddSeparator
+    m_Menu.MenuAdd "Edit the files in it...", MENU_BOOTEDIT
     m_Menu.MenuAdd "Export...", MENU_BOOTEXPORT
     m_Menu.MenuAdd "Remove", MENU_BOOTREMOVE
   End If
   m_Menu.MenuShow Me
 End Sub
+
+'--- The files in a boot image (WORKPLAN T6.2) ---
+
+'The window shows the boot image as it shows a floppy image. The ISO waits in m_Outer until the user goes back.
+Private Sub EditBoot()
+  Dim b() As Byte, r As String, img As IsoImage
+  If Not CanEdit() Then Exit Sub
+  r = ReadBootData(m_Image, m_BootWhich, b)
+  If Len(r) = 0 Then
+    Set img = New IsoImage
+    If Not img.OpenBytes(b, (BootName(m_BootWhich) & " boot image")) Then r = img.ErrText
+    If (Len(r) = 0) And (Not img.IsFat) Then r = "It is an ISO itself."
+    If (Len(r) > 0) And (m_BootWhich = BOOT_BIOS) Then r = "This boot image has no files in it that ISOEditor can read. Most boot images for a BIOS are one program."
+  End If
+  If Len(r) > 0 Then
+    TellProblem m_Image.Title, r, "The files cannot be shown"
+    Exit Sub
+  End If
+  Set m_Outer = m_Image
+  m_InnerWhich = m_BootWhich
+  m_OuterFolder = m_Folder
+  ShowOther img, 0
+  Status1.Text = ("These are the files in the " & BootName(m_InnerWhich) & " boot image. ""Put it back"" puts the changed ones into the ISO.")
+End Sub
+
+'Another image in the window, with Folder open.
+Private Sub ShowOther(Image As IsoImage, ByVal Folder As Long)
+  Set m_Image = Image
+  m_Folder = 0
+  ShowImage
+  treFolders.SetRoot 0
+  If Folder > 0 Then SelectInTree Folder
+  ShowFolder Folder
+End Sub
+
+'Back to the ISO; asks when the boot image has changes. False: the user stays in it.
+Private Function LeaveBoot() As Boolean
+  Dim f As frmAsk, k As Long, img As IsoImage
+  If m_Image.Unsaved Or HasBytes() Then
+    Set f = New frmAsk
+    f.AddLine m_Image.Title
+    f.AddLine ("Changes: " & IIf(HasBytes(), BytesText(), m_Image.ChangesText) & "."), COLOR_YELLOW
+    k = f.Ask(Me, "Put the changed boot image into the ISO?", "Put it back|Drop the changes|Cancel")
+    Unload f
+    If k = 1 Then
+      LeaveBoot = PutBack()
+      Exit Function
+    ElseIf k <> 2 Then
+      Exit Function
+    End If
+  End If
+  Set img = m_Outer
+  Set m_Outer = Nothing
+  ShowOther img, m_OuterFolder
+  LeaveBoot = True
+End Function
+
+'The changed boot image becomes a change of the ISO. True when it is there.
+Private Function PutBack() As Boolean
+  Dim b() As Byte, r As String, s As BootSource, img As IsoImage, old As Currency, f As frmAsk, larger As Boolean, notes As Collection, i As Long
+  Set notes = New Collection
+  old = m_Image.Size
+  Screen.MousePointer = vbHourglass
+  If HasBytes() Then
+    If Not m_Reader.ReadBytes(0, CLng(m_Image.Size), b) Then r = "The boot image can no longer be read."
+  Else
+    r = PlanSave(m_Image)
+    Set notes = SaveNotes
+    If Len(r) = 0 Then
+      r = FatToBytes(b)
+    ElseIf FatIsFull And (m_InnerWhich = BOOT_UEFI) Then
+      r = FatEnlarge(m_Image, b)
+      larger = (Len(r) = 0)
+    End If
+    EndSave
+    m_Image.ReleaseSource
+  End If
+  Screen.MousePointer = vbDefault
+  If Len(r) > 0 Then
+    TellProblem m_Image.Title, r, "The boot image could not be put back"
+    Exit Function
+  End If
+  If larger Then
+    Set f = New frmAsk
+    f.AddLine ("The files need more room than the boot image has (" & SizeText(old) & ").")
+    f.AddLine ("It can be made anew with " & SizeText(UBound(b) + 1) & ". UEFI starts boot images of any size.")
+    f.AddLine "Only its files, folders and label are kept: not its boot sector, and not the marks for system and read-only files."
+    For i = 1 To notes.Count
+      f.AddLine notes(i)
+    Next i
+    larger = (f.Ask(Me, "Make the boot image larger?", "Make it larger|Cancel") = 1)
+    Unload f
+    If Not larger Then Exit Function
+  ElseIf notes.Count > 0 Then
+    Set f = New frmAsk
+    For i = 1 To notes.Count
+      f.AddLine notes(i)
+    Next i
+    i = f.Ask(Me, "Put the changed boot image into the ISO?", "Put it back|Cancel")
+    Unload f
+    If i <> 1 Then Exit Function
+  End If
+  Set s = BootWithData(m_Outer, m_InnerWhich, b)
+  Set img = m_Outer
+  Set m_Outer = Nothing
+  ShowOther img, m_OuterFolder
+  ApplyBoot IIf(m_InnerWhich = BOOT_BIOS, s, Nothing), IIf(m_InnerWhich = BOOT_UEFI, s, Nothing), ("Change the files in the " & BootName(m_InnerWhich) & " boot image"), (BootName(m_InnerWhich) & " boot image changed. Save the ISO to keep it.")
+  PutBack = True
+End Function
 
 Private Function BootName(ByVal Which As Long) As String
   BootName = PlatformName(BootPlatform(Which))
@@ -1195,7 +1380,7 @@ Private Sub ShowBootEntry(b As BOOT_SETUP, ByVal Platform As Long, ByVal First A
       lblBoot(First).ForeColor = IIf(.Bootable, COLOR_GREEN, COLOR_YELLOW)
       If .Node >= 0 Then named = m_Image.IsAlive(.Node)
       If named Then s = m_Image.NodeName(.Node) Else s = "Boot image"
-      If Not (.NewData Is Nothing) Then s = ("New, from " & .NewData.Origin)
+      If Not (.NewData Is Nothing) Then s = IIf(Len(.NewData.Origin) > 0, ("New, from " & .NewData.Origin), "Changed")
       s = (s & ", " & ShortSize(.Length))
     End If
     If n > 1 Then s = (s & ", 1 of " & CStr(n))
@@ -1539,8 +1724,29 @@ Private Function ChosenNodes(Nodes() As Long) As Long
 End Function
 
 Private Sub cmdExtract_Click()
-  Dim nodes() As Long, n As Long, s As String
   If m_Busy Or (m_Image Is Nothing) Then Exit Sub
+  If Not (m_Image.Cd Is Nothing) Then
+    If m_Image.Cd.AudioCount > 0 Then
+      NewMenu False
+      m_Menu.MenuAdd "Files...", MENU_EXTRACT
+      m_Menu.MenuAdd "Audio tracks...", MENU_AUDIO
+      m_Menu.MenuShow Me
+      Exit Sub
+    End If
+  End If
+  ExtractChosen
+End Sub
+
+Private Sub ExportAudio(Cd As CdImage)
+  Dim f As frmAudio, s As String
+  Set f = New frmAudio
+  s = f.ShowTracks(Me, Cd)
+  Unload f
+  If Len(s) > 0 Then Status1.Text = s
+End Sub
+
+Private Sub ExtractChosen()
+  Dim nodes() As Long, n As Long, s As String
   n = ChosenNodes(nodes)
   If n = 0 Then
     Status1.Text = "This folder is empty: there is nothing to extract."
@@ -1611,6 +1817,7 @@ End Function
 Private Sub ShowUnsaved()
   Dim s As String
   cmdSave.Enabled = False
+  Me.Caption = (GetApplicationName & IIf(m_Outer Is Nothing, "", " - boot image"))
   txtLabel.Enabled = (Not HasBytes())
   If Not (m_Image Is Nothing) Then
     cmdSave.Enabled = (m_Image.Unsaved Or m_Image.IsNew Or HasBytes())
@@ -1744,6 +1951,10 @@ End Function
 
 Private Sub m_Menu_Chosen(ByVal Id As Long)
   Dim a() As Long
+  If Id > MENU_NEWFLOPPY Then
+    NewFloppy (Id - MENU_NEWFLOPPY)
+    Exit Sub
+  End If
   Select Case Id
     Case MENU_ADDFILES
       AddFiles
@@ -1753,6 +1964,10 @@ Private Sub m_Menu_Chosen(ByVal Id As Long)
       CopyBoot
     Case MENU_BOOTFILE
       BootFile
+    Case MENU_AUDIO
+      ExportAudio m_Image.Cd
+    Case MENU_BOOTEDIT
+      EditBoot
     Case MENU_BOOTEXPORT
       ExportBoot
     Case MENU_BOOTREMOVE
@@ -1788,7 +2003,7 @@ Private Sub m_Menu_Chosen(ByVal Id As Long)
         ExtractNodes a, 1, ("Extract " & m_Image.NodeName(m_Folder) & " to:")
       Else
         If m_MenuOnTree Then lstFiles.ClearSelection
-        cmdExtract_Click
+        ExtractChosen
       End If
   End Select
 End Sub
@@ -1816,7 +2031,7 @@ Friend Sub FilesDropped(Files() As String, ByVal Count As Long)
   If m_Busy Or (IsWindowEnabled(Me.hWnd) = 0) Then Exit Sub
   Call SetForegroundWindow(Me.hWnd)
   If m_Image Is Nothing Then
-    If Count = 1 Then OpenPath Files(0) Else Status1.Text = "Open an ISO image or make a new one first."
+    If Count = 1 Then OpenPath Files(0) Else Status1.Text = "Open an image or make a new one first."
     Exit Sub
   End If
   If Not CanEdit() Then Exit Sub
@@ -2100,7 +2315,7 @@ Private Sub SyncSectors()
     If m_SectorView Then ShowSectorState
     Exit Sub
   End If
-  pos = (16@ * ISO_SECTOR)
+  pos = FirstPlace()
   If Not ((m_SectorsFor Is Nothing) Or (m_Image Is Nothing)) Then
     'The same file, saved: the view stays where it is.
     If (Len(m_SectorsPath) > 0) And (StrComp(m_SectorsPath, m_Image.Path, vbTextCompare) = 0) Then pos = hexMain.CursorPos
@@ -2113,18 +2328,31 @@ Private Sub SyncSectors()
   m_StructKey = ""
   m_LastFound = -1
   hexMain.SetSource m_Reader
-  If hexMain.HasSource Then hexMain.ShowAt pos, (Int(pos / ISO_SECTOR) * ISO_SECTOR)
+  If hexMain.HasSource Then hexMain.ShowAt pos, (Int(pos / m_Reader.SectorSize) * m_Reader.SectorSize)
   If m_SectorView Then ShowSectorState
 End Sub
 
+'An ISO's volume descriptors, or the boot sector of a floppy disk.
+Private Function FirstPlace() As Currency
+  FirstPlace = (16@ * ISO_SECTOR)
+  If Not (m_Image Is Nothing) Then
+    If m_Image.IsFat Then FirstPlace = 0
+  End If
+End Function
+
 'What can be used, and why nothing is shown.
 Private Sub ShowSectorState()
-  Dim b As BOOT_SETUP, has As Boolean
+  Dim b As BOOT_SETUP, has As Boolean, fat As Boolean
   has = hexMain.HasSource
+  If Not (m_Image Is Nothing) Then fat = m_Image.IsFat
+  cmdToVolume.Caption = IIf(fat, "Boot sector", "Volume descriptors")
+  cmdToCatalog.Caption = IIf(fat, "File table (FAT)", "Boot catalog")
+  cmdToBios.Caption = IIf(fat, "Main folder", "BIOS boot image")
+  cmdToUefi.Caption = IIf(fat, "First cluster", "UEFI boot image")
   hexMain.Visible = has
   lblHex.Visible = (Not has)
   If m_Image Is Nothing Then
-    lblHex.Caption = "Open an ISO image to see its sectors."
+    lblHex.Caption = "Open an image to see its sectors."
   Else
     lblHex.Caption = "The new image has no sectors yet. Save it first."
     m_Image.GetFileBoot b
@@ -2139,7 +2367,11 @@ Private Sub ShowSectorState()
   cmdNext.Enabled = has
   cmdFind.Enabled = has
   cmdToVolume.Enabled = has
-  If has Then
+  If has And fat Then
+    cmdToCatalog.Enabled = True
+    cmdToBios.Enabled = True
+    cmdToUefi.Enabled = True
+  ElseIf has Then
     cmdToCatalog.Enabled = (b.CatalogSector >= 0)
     cmdToBios.Enabled = (FindEntry(b, BOOT_BIOS) >= 0)
     cmdToUefi.Enabled = (FindEntry(b, BOOT_UEFI) >= 0)
@@ -2362,7 +2594,7 @@ End Sub
 'The line before each sector: what is in it.
 Private Sub hexMain_GetSectorLabel(ByVal Sector As Currency, Text As String)
   Dim p As STRUCT_PLACE
-  StructAt (Sector * ISO_SECTOR), p
+  StructAt (Sector * m_Reader.SectorSize), p
   If Len(p.Name) > 0 Then Text = (Text & " " & Chr$(183) & " " & ShortText(p.Name, 48))
 End Sub
 
@@ -2381,7 +2613,7 @@ End Sub
 
 'Puts the cursor on a byte, with its sector at the top.
 Private Sub GoToByte(ByVal Pos As Currency)
-  hexMain.ShowAt Pos, (Int(Pos / ISO_SECTOR) * ISO_SECTOR)
+  hexMain.ShowAt Pos, (Int(Pos / m_Reader.SectorSize) * m_Reader.SectorSize)
   FocusHex
 End Sub
 
@@ -2403,7 +2635,7 @@ Private Sub cmdGo_Click()
   ElseIf v >= m_Reader.SectorCount Then
     Status1.Text = ("The last sector is " & NumText(m_Reader.SectorCount - 1) & ".")
   Else
-    GoToByte (v * ISO_SECTOR)
+    GoToByte (v * m_Reader.SectorSize)
   End If
 End Sub
 
@@ -2430,16 +2662,21 @@ Private Sub StepSector(ByVal Direction As Long)
   ElseIf s >= m_Reader.SectorCount Then
     Status1.Text = "This is the last sector."
   Else
-    hexMain.ShowAt (hexMain.CursorPos + (Direction * ISO_SECTOR)), (s * ISO_SECTOR)
+    hexMain.ShowAt (hexMain.CursorPos + (Direction * m_Reader.SectorSize)), (s * m_Reader.SectorSize)
   End If
 End Sub
 
 Private Sub cmdToVolume_Click()
-  GoToByte (16@ * ISO_SECTOR)
+  GoToByte FirstPlace()
 End Sub
 
 Private Sub cmdToCatalog_Click()
-  Dim b As BOOT_SETUP
+  Dim b As BOOT_SETUP, v As FAT_VOLUME
+  If m_Image.IsFat Then
+    m_Image.GetFat v
+    GoToByte (CCur(v.Reserved) * v.SectorBytes)
+    Exit Sub
+  End If
   m_Image.GetFileBoot b
   If b.CatalogSector < m_Reader.SectorCount Then GoToByte (b.CatalogSector * ISO_SECTOR)
 End Sub
@@ -2453,7 +2690,12 @@ Private Sub cmdToUefi_Click()
 End Sub
 
 Private Sub GoToBoot(ByVal Which As Long)
-  Dim b As BOOT_SETUP, i As Long
+  Dim b As BOOT_SETUP, i As Long, v As FAT_VOLUME
+  If m_Image.IsFat Then
+    m_Image.GetFat v
+    GoToByte IIf(Which = BOOT_BIOS, v.RootPos, v.DataPos)
+    Exit Sub
+  End If
   m_Image.GetFileBoot b
   i = FindEntry(b, Which)
   If i < 0 Then Exit Sub
@@ -2582,7 +2824,7 @@ Private Sub RunFind(ByVal Forward As Boolean)
     If FindLength > 1 Then hexMain.MoveTo (FindResult + (FindLength - 1)), True
     m_LastFound = FindResult
     m_LastLength = FindLength
-    s = ("Found " & FindPatternText & " in sector " & NumText(Int(FindResult / ISO_SECTOR)) & ", offset 0x" & HexText(FindResult) & ".")
+    s = ("Found " & FindPatternText & " in sector " & NumText(Int(FindResult / m_Reader.SectorSize)) & ", offset 0x" & HexText(FindResult) & ".")
   ElseIf r = FIND_BUSY Then
     s = ("The search was stopped at sector " & NumText(FindSector) & ".")
   ElseIf Forward Then
@@ -2776,10 +3018,18 @@ Private Sub Form_KeyDown(KeyCode As Integer, Shift As Integer)
   ElseIf m_SectorView Then
     SectorKey KeyCode, Shift
   ElseIf (KeyCode = vbKeyBack) And (Shift = 0) Then
+    'In the label box it deletes a character.
+    If LabelHasFocus() Then Exit Sub
     KeyCode = 0
     If Not m_Busy Then GoUp
   End If
 End Sub
+
+Private Function LabelHasFocus() As Boolean
+  On Error Resume Next
+  LabelHasFocus = (Me.ActiveControl.Name = "txtLabel")
+  On Error GoTo 0
+End Function
 
 Private Sub Form_Resize()
   If Me.WindowState = vbMinimized Then Exit Sub

@@ -56,6 +56,7 @@ Private Declare Function GetCommandLineW Lib "kernel32" () As Long
 Private Declare Function CommandLineToArgvW Lib "shell32" (ByVal lpCmdLine As Long, pNumArgs As Long) As Long
 Private Declare Function LocalFree Lib "kernel32" (ByVal hMem As Long) As Long
 Private Declare Function lstrlenW Lib "kernel32" (ByVal lpString As Long) As Long
+Private Declare Function GetFullPathNameW Lib "kernel32" (ByVal lpFileName As Long, ByVal nBufferLength As Long, ByVal lpBuffer As Long, ByVal lpFilePart As Long) As Long
 Private Declare Sub CopyMemory Lib "kernel32" Alias "RtlMoveMemory" (Destination As Any, Source As Any, ByVal Length As Long)
 Private Declare Function GetCurrentProcess Lib "kernel32" () As Long
 Private Declare Function OpenProcessToken Lib "advapi32" (ByVal ProcessHandle As Long, ByVal DesiredAccess As Long, TokenHandle As Long) As Long
@@ -144,7 +145,19 @@ Public Function CommandLineFile() As String
     End If
   End If
   Call LocalFree(p)
-  CommandLineFile = s
+  CommandLineFile = FullPath(s)
+End Function
+
+'A path with its drive and folders: "disc.cue" is in the folder the program was started from.
+Private Function FullPath(ByVal Path As String) As String
+  Dim s As String, n As Long
+  FullPath = Path
+  If Len(Path) = 0 Then Exit Function
+  n = GetFullPathNameW(StrPtr(Path), 0, 0, 0)
+  If n = 0 Then Exit Function
+  s = String$(n, 0)
+  n = GetFullPathNameW(StrPtr(Path), n, StrPtr(s), 0)
+  If (n > 0) And (n < Len(s)) Then FullPath = Left$(s, n)
 End Function
 
 'True when Windows keeps this program and Explorer from dragging to each other: it was started "as

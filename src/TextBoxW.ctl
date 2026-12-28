@@ -31,8 +31,9 @@ Option Explicit
 'TextBox is an ANSI window: what is not in the code page becomes "?". This control is a Unicode EDIT window
 '(CreateWindowExW) inside a UserControl, with the look of a flat VB TextBox (Design.md): the same EDIT with a
 'one-pixel window-frame border, background #202020, text #E0E0E0, Consolas 9 bold.
-'The EDIT is not a VB control: VB raises no events for it, and keys typed in it do not reach the form's
-'KeyPreview. The box raises Change and KeyDown itself (modTextBoxW subclasses the EDIT and the UserControl).
+'The EDIT is not a VB control: VB raises no events for it. The box raises Change and KeyDown itself (modTextBoxW
+'subclasses the EDIT and the UserControl). A form with KeyPreview does see keys typed in it, before the box: a
+'form that sets KeyCode to 0 takes the key from the box (Backspace in the label box, run labelkeys-1).
 'VB's message loop would take the arrow and page keys as keys that move between controls, and turn typed
 'characters into its code page: modTextBoxW's message hook and PassChars hand both to the EDIT directly.
 'In the IDE nothing is subclassed (as modWindow): the box then has system colors and raises no events.

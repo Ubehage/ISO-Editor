@@ -114,6 +114,7 @@ Private m_Keys As Collection            'what an item's data is -> its index
 Private m_Map() As Long                 'main node -> node of the other tree
 Private m_Back() As Long                'and back
 Private m_Dead As Collection            'positions of data that only deleted files had
+Private m_IsFat As Boolean              'a floppy image: modFatSave.bas does the work
 Private m_LeftOut As Long
 Private m_FirstLeftOut As String
 Private m_Shortened As Long
@@ -126,7 +127,7 @@ Public Property Get SaveNotes() As Collection
 End Property
 
 Public Property Get SaveSize() As Currency
-  SaveSize = (SaveSectors * ISO_SECTOR)
+  If m_IsFat Then SaveSize = FatSaveSize Else SaveSize = (SaveSectors * ISO_SECTOR)
 End Property
 
 Public Sub AddNote(ByVal Text As String)
@@ -135,6 +136,8 @@ End Sub
 
 Public Sub EndSave()
   Dim i As Long, blank As OUT_TREE, none As BOOT_SETUP
+  m_IsFat = False
+  FatEndSave
   For i = 0 To 2
     SaveTrees(i) = blank
     Set SaveImages(i) = Nothing
@@ -169,6 +172,11 @@ Public Function PlanSave(Image As IsoImage) As String
   For Each v In Image.Losses
     AddLoss CStr(v)
   Next v
+  If Image.IsFat Then
+    m_IsFat = True
+    PlanSave = FatPlan(Image)
+    Exit Function
+  End If
   PlanTrees Image
   PlanBoot
   AddNotes Image
@@ -273,6 +281,15 @@ Private Sub AddNotes(Image As IsoImage)
     If (SaveTrees(TREE_ISO).System = itRockRidge) And (SaveBoot.EntryCount > 0) Then AddNote "The label is changed. Some Linux discs look for their own label when they start, and no longer start without it."
     If SaveTrees(TREE_JOLIET).Used And (Not SaveTrees(TREE_UDF).Used) And (Len(SaveLabel) > 16) Then AddNote ("Windows shows only the first 16 characters of the label: " & Left$(SaveLabel, 16))
   End If
+End Sub
+
+'What a CD has and an ISO has not, when its bytes are saved and no plan is made.
+Public Sub LossNotes(Image As IsoImage)
+  Dim i As Long
+  Set m_Notes = New Collection
+  For i = 1 To Image.CdLosses.Count
+    AddNote ("Not kept: " & Image.CdLosses(i) & ".")
+  Next i
 End Sub
 
 '--- Which file of another tree is which ---
@@ -1069,7 +1086,7 @@ Public Function WriteImage(ByVal Path As String, Progress As SaveProgress) As St
     Exit Function
   End If
   On Error GoTo Failed
-  s = WriteAll(Progress)
+  If m_IsFat Then s = FatWrite(Progress) Else s = WriteAll(Progress)
   If Len(s) = 0 Then
     If Not OutFinish() Then s = ErrorText(OutError)
   End If
@@ -1159,6 +1176,10 @@ End Function
 Public Function CheckImage(ByVal Path As String, Progress As SaveProgress) As String
   Dim img As IsoImage, t As Long, f As IsoFile, e As Long, i As Long
   On Error GoTo Failed
+  If m_IsFat Then
+    CheckImage = FatCheck(Path, Progress)
+    Exit Function
+  End If
   For t = TREE_ISO To TREE_UDF
     If SaveTrees(t).Used Then
       Set img = New IsoImage

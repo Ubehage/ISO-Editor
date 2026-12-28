@@ -194,6 +194,10 @@ Private Sub Work()
     If Not NotesAccepted() Then Exit Sub
     m_Size = SaveSize
   Else
+    If Not (m_Image.Cd Is Nothing) Then
+      LossNotes m_Image
+      If Not NotesAccepted() Then Exit Sub
+    End If
     m_Size = m_Image.Size
   End If
   If Not RoomEnough() Then Exit Sub

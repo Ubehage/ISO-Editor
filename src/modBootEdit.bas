@@ -46,9 +46,16 @@ End Function
 
 'The boot image of another ISO, to be put into this one. "" or why not.
 Public Function BootFromImage(Image As IsoImage, ByVal Which As Long, Result As BootSource) As String
-  Dim boot As BOOT_SETUP, b() As Byte, s As BootSource
+  Dim b() As Byte
   BootFromImage = ReadBootData(Image, Which, b)
   If Len(BootFromImage) > 0 Then Exit Function
+  Set Result = BootWithData(Image, Which, b)
+  Result.Origin = Mid$(Image.Path, (InStrRev(Image.Path, "\") + 1))
+End Function
+
+'The boot image that Image has, started in the same way, with the data b (its own, or with other files in it).
+Public Function BootWithData(Image As IsoImage, ByVal Which As Long, b() As Byte) As BootSource
+  Dim boot As BOOT_SETUP, s As BootSource
   Image.GetBoot boot
   Set s = New BootSource
   With boot.Entries(FindEntry(boot, Which))
@@ -60,10 +67,10 @@ Public Function BootFromImage(Image As IsoImage, ByVal Which As Long, Result As 
     s.Grub2Info = .Grub2Info
   End With
   s.SetData b
+  If (Which = BOOT_UEFI) And (boot.Entries(FindEntry(boot, Which)).Length <> s.Size) Then s.SectorCount = CountFor(s.Size)
   'It gets no file here, so without a boot info table only the count can tell how long it is.
   If (Which = BOOT_BIOS) And (s.Media = 0) And (Not s.InfoTable) And ((CCur(s.SectorCount) * 512) < s.Size) And (s.Size <= (MAX_LOAD * 512&)) Then s.SectorCount = CountFor(s.Size)
-  s.Origin = Mid$(Image.Path, (InStrRev(Image.Path, "\") + 1))
-  Set Result = s
+  Set BootWithData = s
 End Function
 
 'A boot image in a file on a disk. "" or why not.

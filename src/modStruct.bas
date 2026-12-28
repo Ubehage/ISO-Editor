@@ -54,6 +54,9 @@ Public Enum StructKind
   skFile = 12
   skBootImage = 13
   skRockRidge = 14      'a sector with entries that did not fit in the folder records
+  skFatBoot = 15        'floppy images: the boot sector, a copy of the file table, the records of a folder
+  skFatTable = 16
+  skFatFolder = 17
 End Enum
 
 'What holds a byte. Start and Length: one descriptor, one record, or all of a file's piece.
@@ -99,6 +102,8 @@ Private Const MAX_INFO_BYTES As Long = 16777216 'boot images whose checksum is c
 
 Private m_Image As IsoImage
 Private m_Reader As SectorReader
+Private m_Sector As Long                       'its sectors: 2048, in a floppy image mostly 512
+Private m_Fat As FAT_VOLUME
 Private m_Boot As BOOT_SETUP
 Private m_Maps As UDF_MAPS
 Private m_LastVolume As Currency                'the last sector of the volume descriptors
@@ -123,7 +128,12 @@ Public Sub StructLoad(Image As IsoImage, Reader As SectorReader)
   ReDim m_Folders(0 To 255)
   If Reader Is Nothing Then Exit Sub
   If Not Reader.IsOpen Then Exit Sub
+  m_Sector = Reader.SectorSize
   Image.GetFileBoot m_Boot
+  If Image.IsFat Then
+    Image.GetFat m_Fat
+    Exit Sub
+  End If
   Image.GetUdfMaps m_Maps
   For s = 16 To 127
     If Not m_Reader.ReadBytes((s * ISO_SECTOR), ISO_SECTOR, b) Then Exit For
@@ -257,6 +267,10 @@ Public Sub StructAt(ByVal Pos As Currency, Place As STRUCT_PLACE)
   Place = blank
   If m_Reader Is Nothing Then Exit Sub
   If Not m_Reader.IsOpen Then Exit Sub
+  If m_Image.IsFat Then
+    FatStructAt Pos, Place
+    Exit Sub
+  End If
   sec = Int(Pos / ISO_SECTOR)
   Place.Start = (sec * ISO_SECTOR)
   Place.Length = ISO_SECTOR
@@ -502,6 +516,12 @@ Public Function DescribeAt(ByVal Pos As Currency, Info As STRUCT_INFO) As Boolea
       DescribeBootImage pl, Info
     Case skRockRidge
       DescribeMore pl.Start, Info
+    Case skFatBoot
+      DescribeFatBoot Info
+    Case skFatTable
+      DescribeFatTable pl, Pos, Info
+    Case skFatFolder
+      DescribeFatEntry pl, Pos, Info
     Case skSystemArea
       Info.Where = "The first 16 sectors are free for boot code. This part of them has no structure ISOEditor knows."
       DescribeAt = False
@@ -529,7 +549,7 @@ End Function
 
 Private Function IsEmptySector(ByVal Start As Currency) As Boolean
   Dim b() As Byte, i As Long, n As Long
-  n = ISO_SECTOR
+  n = m_Sector
   If (Start + n) > m_Reader.Size Then n = CLng(m_Reader.Size - Start)
   If Not m_Reader.ReadBytes(Start, n, b) Then Exit Function
   For i = 0 To (n - 1)
@@ -544,7 +564,7 @@ Private Sub Add(Info As STRUCT_INFO, ByVal Pos As Currency, ByVal Length As Long
     With .Fields(.FieldCount)
       .Pos = Pos
       .Length = Length
-      If Pos < 0 Then .Offset = -1 Else .Offset = CLng(Pos - (Int(Pos / ISO_SECTOR) * ISO_SECTOR))
+      If Pos < 0 Then .Offset = -1 Else .Offset = CLng(Pos - (Int(Pos / m_Sector) * m_Sector))
       .Name = Name
       .Value = Value
       .Check = CHECK_NONE
@@ -575,8 +595,8 @@ End Sub
 '"515 (etfsboot.com)": a sector, and the file whose data starts there.
 Private Function SectorText(ByVal Pos As Currency) As String
   Dim i As Long, k As Long
-  SectorText = NumText(Int(Pos / ISO_SECTOR))
-  k = CLng(Pos - (Int(Pos / ISO_SECTOR) * ISO_SECTOR))
+  SectorText = NumText(Int(Pos / m_Sector))
+  k = CLng(Pos - (Int(Pos / m_Sector) * m_Sector))
   If k <> 0 Then SectorText = (SectorText & ", byte " & HexN(k, 3))
   i = m_Image.NodeAt(Pos)
   If i >= 0 Then SectorText = (SectorText & " (" & m_Image.NodeName(i) & ")")
@@ -611,6 +631,191 @@ Private Sub SetFix(Info As STRUCT_INFO, ByVal Value As Currency, ByVal CoverStar
     .CoverLength = CoverLength
   End With
 End Sub
+
+'--- Floppy images (WORKPLAN T6.1) ---
+
+Private Sub FatStructAt(ByVal Pos As Currency, Place As STRUCT_PLACE)
+  Dim i As Long, c As Long, start As Currency, offset As Currency, length As Currency, at As Currency
+  Place.Start = (Int(Pos / m_Sector) * m_Sector)
+  Place.Length = m_Sector
+  If Pos < m_Sector Then
+    SetPlace Place, skFatBoot, 0, 0, 0, m_Sector, "Boot sector"
+    Exit Sub
+  ElseIf Pos < (CCur(m_Fat.Reserved) * m_Sector) Then
+    Place.Name = "Reserved sector"
+    Exit Sub
+  ElseIf Pos < m_Fat.RootPos Then
+    i = CLng(Int((Pos - (CCur(m_Fat.Reserved) * m_Sector)) / m_Fat.FatBytes))
+    SetPlace Place, skFatTable, i, 0, ((CCur(m_Fat.Reserved) * m_Sector) + (CCur(i) * m_Fat.FatBytes)), m_Fat.FatBytes, ("File table (FAT), copy " & CStr(i + 1))
+    Exit Sub
+  ElseIf Pos < m_Fat.DataPos Then
+    SetPlace Place, skFatFolder, 0, 0, m_Fat.RootPos, (m_Fat.DataPos - m_Fat.RootPos), "Main folder"
+    Exit Sub
+  End If
+  c = 0
+  If Pos < (m_Fat.DataPos + (CCur(m_Fat.ClusterCount) * m_Fat.ClusterBytes)) Then c = (CLng(Int((Pos - m_Fat.DataPos) / m_Fat.ClusterBytes)) + 2)
+  If c = 0 Then
+    Place.Name = "After the last cluster"
+    Exit Sub
+  End If
+  i = m_Image.NodeHolding(Pos, start, offset, length)
+  If i > 0 Then
+    If m_Image.NodeKind(i) = nkFolder Then
+      SetPlace Place, skFatFolder, i, 0, start, length, ("Folder " & m_Image.NodePath(i))
+    Else
+      SetPlace Place, skFile, i, 0, start, length, m_Image.NodePath(i)
+    End If
+    Exit Sub
+  End If
+  at = FatClusterPos(m_Fat, c)
+  If at > Place.Start Then Place.Start = at
+  If (at + m_Fat.ClusterBytes) < (Place.Start + Place.Length) Then Place.Length = ((at + m_Fat.ClusterBytes) - Place.Start)
+  If m_Fat.Table(c) = 0 Then
+    Place.Name = ("Free (cluster " & CStr(c) & ")")
+  ElseIf m_Fat.Table(c) = IIf(m_Fat.Fat16, &HFFF7&, &HFF7&) Then
+    Place.Name = ("Marked as bad (cluster " & CStr(c) & ")")
+  Else
+    i = m_Image.NodeHolding(at, start, offset, length)
+    If i > 0 Then Place.Name = ("Unused end of " & m_Image.NodePath(i)) Else Place.Name = ("In use, but by no file (cluster " & CStr(c) & ")")
+  End If
+End Sub
+
+Private Sub DescribeFatBoot(Info As STRUCT_INFO)
+  Dim b() As Byte, i As Long, code As Boolean
+  If Not m_Reader.ReadBytes(0, m_Sector, b) Then Exit Sub
+  Add Info, 0, 3, "Jump to the code", (HexN(b(0), 2) & " " & HexN(b(1), 2) & " " & HexN(b(2), 2))
+  Add Info, 3, 8, "Made by", TrimField(ByteText(b, 3, 8))
+  If Not m_Fat.HasBpb Then
+    Add Info, -1, 0, "Disk", "as before DOS 2: known by its size"
+    Exit Sub
+  End If
+  Add Info, 11, 2, "Bytes per sector", CStr(U16(b, 11))
+  Add Info, 13, 1, "Sectors per cluster", CStr(b(13))
+  Add Info, 14, 2, "Reserved sectors", CStr(U16(b, 14))
+  Add Info, 16, 1, "File tables (FAT)", CStr(b(16))
+  SetJump Info, (CCur(m_Fat.Reserved) * m_Sector)
+  Add Info, 17, 2, "Entries in main folder", CStr(U16(b, 17))
+  SetJump Info, m_Fat.RootPos
+  Add Info, 19, 2, "Sectors", NumText(U16(b, 19))
+  Add Info, 21, 1, "Kind of disk", HexN(b(21), 2)
+  Add Info, 22, 2, "Sectors per table", CStr(U16(b, 22))
+  Add Info, 24, 2, "Sectors per track", CStr(U16(b, 24))
+  Add Info, 26, 2, "Heads", CStr(U16(b, 26))
+  Add Info, -1, 0, "Data starts at sector", NumText(Int(m_Fat.DataPos / m_Sector))
+  SetJump Info, m_Fat.DataPos
+  Add Info, -1, 0, "Clusters", (NumText(m_Fat.ClusterCount) & " (" & IIf(m_Fat.Fat16, "FAT16", "FAT12") & ")")
+  If U16(b, 19) = 0 Then Add Info, 32, 4, "Sectors (large)", NumText(U32(b, 32))
+  If b(38) = &H29 Then
+    Add Info, 36, 1, "BIOS drive", HexN(b(36), 2)
+    Add Info, 39, 4, "Serial number", (HexRev(b, 41, 2) & "-" & HexRev(b, 39, 2))
+    Add Info, 43, 11, "Label", TrimField(OemText(ByteText(b, 43, 11)))
+    Add Info, 54, 8, "File system", TrimField(ByteText(b, 54, 8))
+  End If
+  If m_Sector < 512 Then Exit Sub
+  For i = 62 To 509
+    If b(i) <> 0 Then code = True
+  Next i
+  Add Info, 62, 448, "Boot code", IIf(code, "448 bytes", "none")
+  Add Info, 510, 2, "Boot signature", (HexN(b(510), 2) & " " & HexN(b(511), 2))
+End Sub
+
+'Eight entries of the table: in FAT12 they fill 12 bytes, and two of them share one.
+Private Sub DescribeFatTable(Place As STRUCT_PLACE, ByVal Pos As Currency, Info As STRUCT_INFO)
+  Dim b() As Byte, size As Long, first As Long, i As Long, v As Long, s As String, at As Currency
+  size = IIf(m_Fat.Fat16, 16, 12)
+  first = (CLng(Int((Pos - Place.Start) / size)) * 8)
+  Info.Start = (Place.Start + ((first \ 8) * CCur(size)))
+  If (Info.Start + size) > (Place.Start + Place.Length) Then size = CLng((Place.Start + Place.Length) - Info.Start)
+  Info.Length = size
+  If first > (m_Fat.ClusterCount + 1) Then
+    Info.Where = "This part of the table is not used."
+    Exit Sub
+  End If
+  Info.Where = ("Clusters " & CStr(first) & " to " & CStr(IIf((first + 7) > (m_Fat.ClusterCount + 1), (m_Fat.ClusterCount + 1), (first + 7))) & ": where each file goes on")
+  If Not m_Reader.ReadBytes(Info.Start, size, b) Then Exit Sub
+  For i = 0 To 7
+    If (first + i) > (m_Fat.ClusterCount + 1) Then Exit For
+    v = FatGet(b, 0, m_Fat.Fat16, i)
+    at = -1
+    If (first + i) = 0 Then
+      s = "kind of disk"
+    ElseIf (first + i) = 1 Then
+      s = "state of the disk"
+    ElseIf v = 0 Then
+      s = "free"
+    ElseIf v >= IIf(m_Fat.Fat16, &HFFF8&, &HFF8&) Then
+      s = "the last one of a file"
+    ElseIf v = IIf(m_Fat.Fat16, &HFFF7&, &HFF7&) Then
+      s = "bad"
+    ElseIf FatIsCluster(m_Fat, v) Then
+      s = ("goes on at " & CStr(v))
+      at = FatClusterPos(m_Fat, v)
+    Else
+      s = "wrong: there is no such cluster"
+    End If
+    Add Info, (Info.Start + IIf(m_Fat.Fat16, (i * 2), ((i * 3) \ 2))), 2, ("Cluster " & CStr(first + i)), (HexN(v, IIf(m_Fat.Fat16, 4, 3)) & " " & s)
+    SetJump Info, at
+  Next i
+End Sub
+
+Private Sub DescribeFatEntry(Place As STRUCT_PLACE, ByVal Pos As Currency, Info As STRUCT_INFO)
+  Dim b() As Byte, p As Currency, i As Long, s As String, c As Long, a As Long
+  p = (Place.Start + (Int((Pos - Place.Start) / FAT_ENTRY) * FAT_ENTRY))
+  Info.Start = p
+  Info.Length = FAT_ENTRY
+  Info.Where = IIf(Place.Index = 0, "Main folder", m_Image.NodePath(Place.Index))
+  Info.Title = "Folder entry"
+  If (p + FAT_ENTRY) > (Place.Start + Place.Length) Then
+    Info.Length = CLng((Place.Start + Place.Length) - p)
+    Exit Sub
+  End If
+  If Not m_Reader.ReadBytes(p, FAT_ENTRY, b) Then Exit Sub
+  a = b(11)
+  If b(0) = 0 Then
+    Info.Title = "Unused folder entry"
+    Exit Sub
+  ElseIf b(0) = &HE5 Then
+    Info.Title = "Deleted folder entry"
+  End If
+  If (a And 63) = 15 Then
+    If b(0) <> &HE5 Then Info.Title = "Part of a long name"
+    For i = 0 To 12
+      c = U16(b, LongCharAt(i))
+      If (c = 0) Or (c = 65535) Then Exit For
+      If c > 32767 Then c = (c - 65536)
+      s = (s & ChrW$(c))
+    Next i
+    Add Info, p, 1, "Part", (CStr(b(0) And 31) & IIf((b(0) And 64) <> 0, " (the last)", ""))
+    Add Info, (p + 1), 10, "Letters", s
+    Add Info, (p + 11), 1, "Attributes", "0F long name"
+    Add Info, (p + 13), 1, "Sum of the short name", HexN(b(13), 2)
+    Exit Sub
+  End If
+  If (a And 8) <> 0 Then
+    If b(0) <> &HE5 Then Info.Title = "Label of the disk"
+    Add Info, p, 11, "Label", TrimField(OemText(ByteText(b, 0, 11)))
+  Else
+    Add Info, p, 11, "Short name", ShortName(b, 0)
+  End If
+  If (a And 1) <> 0 Then s = (s & ", read-only")
+  If (a And 2) <> 0 Then s = (s & ", hidden")
+  If (a And 4) <> 0 Then s = (s & ", system")
+  If (a And 8) <> 0 Then s = (s & ", label")
+  If (a And 16) <> 0 Then s = (s & ", folder")
+  If (a And 32) <> 0 Then s = (s & ", archive")
+  Add Info, (p + 11), 1, "Attributes", (HexN(a, 2) & " " & Mid$(s, 3))
+  If U16(b, 16) <> 0 Then Add Info, (p + 14), 4, "Made", FatDateText(U16(b, 16), U16(b, 14))
+  If U16(b, 18) <> 0 Then Add Info, (p + 18), 2, "Last opened", Left$(FatDateText(U16(b, 18), 0), 10)
+  Add Info, (p + 22), 4, "Changed", FatDateText(U16(b, 24), U16(b, 22))
+  If (a And 8) <> 0 Then Exit Sub
+  Add Info, (p + 26), 2, "First cluster", CStr(U16(b, 26))
+  If FatIsCluster(m_Fat, U16(b, 26)) Then SetJump Info, FatClusterPos(m_Fat, U16(b, 26))
+  Add Info, (p + 28), 4, "Size", (NumText(U32(b, 28)) & " bytes")
+End Sub
+
+Private Function FatDateText(ByVal D As Long, ByVal T As Long) As String
+  FatDateText = (CStr((D \ 512) + 1980) & "-" & Format$(((D \ 32) And 15), "00") & "-" & Format$((D And 31), "00") & " " & Format$((T \ 2048), "00") & ":" & Format$(((T \ 32) And 63), "00") & ":" & Format$(((T And 31) * 2), "00"))
+End Function
 
 '--- Partition tables (../DiskEditor/modStruct.bas) ---
 
@@ -982,7 +1187,7 @@ Private Sub DescribeFile(ByVal Node As Long, ByVal Pos As Currency, Info As STRU
   Info.Where = m_Image.NodePath(Node)
   Add Info, -1, 0, "Byte in the file", ("0x" & HexText(offset) & " (" & NumText(offset) & ")")
   Add Info, -1, 0, "Size of the file", (NumText(m_Image.NodeSize(Node)) & " bytes")
-  Add Info, -1, 0, IIf((offset - (Pos - start)) = 0, "Starts at sector", "This piece at sector"), NumText(Int(start / ISO_SECTOR))
+  Add Info, -1, 0, IIf((offset - (Pos - start)) = 0, "Starts at sector", "This piece at sector"), NumText(Int(start / m_Sector))
   SetJump Info, start
   For i = 0 To (m_Boot.EntryCount - 1)
     If InRange(Pos, (m_Boot.Entries(i).Sector * ISO_SECTOR), m_Boot.Entries(i).Length) Then Add Info, -1, 0, "Also", ("the " & PlatformName(m_Boot.Entries(i).Platform) & " boot image")

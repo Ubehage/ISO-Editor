@@ -13,7 +13,7 @@ Attribute VB_PredeclaredId = False
 Attribute VB_Exposed = False
 Option Explicit
 
-'The open image as sectors of 2048 bytes, for the hex view, the structures and Find (WORKPLAN T4.1). It reads through
+'The open image as sectors of 2048 bytes (512 in a floppy image), for the hex view, the structures and Find (WORKPLAN T4.1). It reads through
 'the IsoImage, so the file is opened once only. Bytes the user changes are kept here, in memory, per sector: the bytes
 'as first read (Old) and as they are now (Cur), and every read gives the changed ones. That part is
 '../DiskEditor/DiskReader.cls. Nothing is written here.
@@ -60,11 +60,12 @@ Public Sub SetImage(Image As IsoImage)
   m_Size = 0
   m_SectorCount = 0
   m_SectorSize = ISO_SECTOR
+  If Not (Image Is Nothing) Then m_SectorSize = Image.SectorBytes
   If Image Is Nothing Then Exit Sub
   If Image.IsNew Then Exit Sub
   Set m_Image = Image
   m_Size = Image.Size
-  m_SectorCount = -Int(-(m_Size / ISO_SECTOR))
+  m_SectorCount = -Int(-(m_Size / m_SectorSize))
 End Sub
 
 Public Property Get IsOpen() As Boolean

@@ -16,7 +16,7 @@ Option Explicit
 'An open ISO image: its file systems and one tree of files and folders, with the place of each one's data in
 'the image (WORKPLAN T1.1). modIso9660.bas and modUdf.bas read the file systems and fill the tree through the
 'Friend members. Which one gives the tree: UDF (Windows images keep their real files there), else Rock Ridge,
-'else Joliet, else plain ISO 9660.
+'else Joliet, else plain ISO 9660. An image of a floppy disk has FAT12 or FAT16 instead (modFatRead.bas, WORKPLAN T6.1).
 'What an image says is never trusted: every position and length is checked, and what cannot be right becomes
 'a warning (the rest is still shown) or, when nothing can be shown, ErrText.
 
@@ -73,6 +73,7 @@ Private m_JolietLabel As String
 Private m_BootCatalog As Currency 'sector of the El Torito boot catalog, -1 = none
 Private m_Boot As BOOT_SETUP
 Private m_BootNew(0 To 1) As BootSource  'BIOS and UEFI: what is to replace the first entry; Nothing = no change
+Private m_CdLosses As Collection
 Private m_Losses As Collection    'what was read past and cannot be kept when the image is saved
 Private m_Extensions As String    'Rock Ridge: the ER entries
 Private m_UdfRaw(0 To 3) As RAW_SECTOR
@@ -96,6 +97,12 @@ Private m_OldData As Currency     'bytes of the files' data in the image; -1 = n
 Private m_Source As IsoFile       'the file on a disk that is being read
 Private m_DetachedPath As String
 Private m_IsNew As Boolean        'made here and not saved yet: there is no file
+Private m_Fat As FAT_VOLUME       'a floppy image (m_Tree = itFat), and what a new one starts with
+Private m_Blank() As Byte
+Private m_FatUsed As Currency     'bytes of its clusters that are taken
+Private m_Name As String          'of an image in memory
+Private m_CdBytes As Currency     'what its files take as an ISO, about; 0 = not counted yet
+Private m_Cd As CdImage           'the image of a whole CD (WORKPLAN T6.3); Nothing = an ISO or a floppy image
 
 Private Sub Class_Initialize()
   Set m_File = New IsoFile
@@ -104,10 +111,20 @@ Private Sub Class_Initialize()
 End Sub
 
 Private Sub Clear()
+  Dim noFat As FAT_VOLUME, noBoot As BOOT_SETUP
   m_File.CloseFile
+  m_Fat = noFat
+  m_Boot = noBoot
+  m_Boot.CatalogSector = -1
+  Erase m_Blank
+  m_FatUsed = 0
+  m_Name = ""
+  Set m_Cd = Nothing
+  m_CdBytes = 0
   ClearTree
   Set m_Warnings = New Collection
   Set m_Losses = New Collection
+  Set m_CdLosses = New Collection
   m_Extensions = ""
   Erase m_UdfRaw
   m_UdfMaps.Count = 0
@@ -171,29 +188,107 @@ Public Sub MakeNew(ByVal NewLabel As String)
   m_NewSize = NEW_BYTES
 End Sub
 
+'An empty floppy image of Kib KiB that is not in a file yet.
+Public Sub MakeNewFloppy(ByVal Kib As Long)
+  Dim n As ISO_NODE
+  Clear
+  m_IsNew = True
+  m_Tree = itFat
+  FatBlank Kib, m_Fat, m_Blank
+  n.Parent = -1
+  n.Kind = nkFolder
+  Call AddNode(n)
+  m_NewSize = m_Fat.Size
+End Sub
+
 'Opens an image and reads its tree; Want asks for one file system (itAuto: the best one there is). False when
 'nothing can be shown: ErrText says why, and the image is closed again.
 Public Function OpenImage(ByVal Path As String, Optional ByVal Want As IsoTree = itAuto) As Boolean
-  Dim e As Long, s As String
+  Dim e As Long
   Clear
-  e = m_File.OpenFile(Path)
-  If e <> 0 Then
+  e = OpenAny(Path)
+  If e > 0 Then
     m_ErrText = ("The file could not be opened: " & ErrorText(e))
-    Exit Function
+  ElseIf e = 0 Then
+    OpenImage = ReadOpened(Want)
   End If
+End Function
+
+'The file, or the CD it is the image of. Returns 0, the Windows error, or -1 (m_ErrText).
+Private Function OpenAny(ByVal Path As String) As Long
+  Dim cd As CdImage, s As String
+  On Error GoTo Failed
+  Set cd = New CdImage
+  Select Case cd.OpenCd(Path)
+    Case 1
+      If cd.HasData Then
+        m_File.OpenCd cd, Path
+      Else
+        s = "This CD has audio tracks only, and no files."
+      End If
+      Set m_Cd = cd
+    Case -1
+      s = cd.ErrText
+    Case Else
+      On Error GoTo 0
+      OpenAny = m_File.OpenFile(Path)
+      Exit Function
+  End Select
+Done:
+  If Len(s) > 0 Then
+    m_ErrText = s
+    OpenAny = -1
+  End If
+  Exit Function
+Failed:
+  s = ("The CD image is damaged and could not be read (" & Err.Description & ").")
+  Resume Done
+End Function
+
+'The CD this is the image of, or Nothing. It is there after an audio CD could not be opened, too.
+Friend Property Get Cd() As CdImage
+  Set Cd = m_Cd
+End Property
+
+'The same for an image in memory: the boot image of an ISO (WORKPLAN T6.2). Name is what to call it.
+Friend Function OpenBytes(b() As Byte, ByVal Name As String) As Boolean
+  Clear
+  m_File.OpenBytes b
+  m_Name = Name
+  OpenBytes = ReadOpened(itAuto)
+End Function
+
+Private Function ReadOpened(ByVal Want As IsoTree) As Boolean
+  Dim s As String, why As String, keep As CdImage
   On Error GoTo Failed
   s = ScanDescriptors()
-  If Len(s) = 0 Then s = ReadTree(Want)
+  If Len(s) = 0 Then
+    s = ReadTree(Want)
+  ElseIf FatDetect(Me, m_File.Size, m_Fat, why) Then
+    m_Tree = itFat
+    s = ReadFat(Me, m_Fat)
+  ElseIf Len(why) > 0 Then
+    s = why
+  End If
   On Error GoTo 0
 Done:
   If Len(s) = 0 Then
-    ReadBootSetup
+    If m_Tree = itFat Then
+      m_Label = TrimField(OemText(Left$(m_Fat.LabelRaw, FAT_LABEL_CHARS)))
+      CountFat
+    Else
+      ReadBootSetup
+    End If
     m_FirstLabel = m_Label
-    m_NewSize = m_File.Size
+    If Not (m_Cd Is Nothing) Then CheckCd
+    m_NewSize = ImageBytes()
     If m_WarningCount > MAX_WARNINGS Then m_Warnings.Add ("... and " & CStr(m_WarningCount - MAX_WARNINGS) & " more")
-    OpenImage = True
+    ReadOpened = True
   Else
+    'Its audio tracks can still be exported.
+    Set keep = m_Cd
     Clear
+    Set m_Cd = keep
     m_ErrText = s
   End If
   Exit Function
@@ -202,6 +297,31 @@ Failed:
   s = ("The image is damaged and could not be read (" & Err.Description & ").")
   Resume Done
 End Function
+
+'What an ISO has no place for: audio tracks, and files in the larger sectors of Video CDs.
+Private Sub CheckCd()
+  Dim i As Long, n As Long, first As String
+  For i = 0 To (m_NodeCount - 1)
+    If (m_Nodes(i).Kind = nkFile) And (m_Nodes(i).ExtentCount > 0) Then
+      If (m_Extents(m_Nodes(i).FirstExtent).Pos >= 0) And (m_Extents(m_Nodes(i).FirstExtent).Pos < m_File.Size) Then
+        If m_Cd.IsForm2(CLng(Int(m_Extents(m_Nodes(i).FirstExtent).Pos / ISO_SECTOR))) Then
+          If n = 0 Then first = NodePath(i)
+          n = (n + 1)
+        End If
+      End If
+    End If
+  Next i
+  If n > 0 Then
+    AddWarning (IIf(n = 1, "1 file is", (CStr(n) & " files are")) & " stored in the larger sectors of Video CDs (Mode 2 Form 2), for example " & first & ". Only a part of each sector can be read here: such files come out damaged.")
+    NoteCdLoss "files in the larger sectors of Video CDs (Mode 2 Form 2): they will be damaged"
+  End If
+  If m_Cd.AudioCount > 0 Then NoteCdLoss (IIf(m_Cd.AudioCount = 1, "the audio track", ("the " & CStr(m_Cd.AudioCount) & " audio tracks")) & " of the CD. ""Extract..."" makes MP3 or WAV files of " & IIf(m_Cd.AudioCount = 1, "it", "them"))
+End Sub
+
+Private Sub NoteCdLoss(ByVal Text As String)
+  NoteLoss Text
+  m_CdLosses.Add Text
+End Sub
 
 'A boot setup too damaged to read must not keep the files from being shown.
 Private Sub ReadBootSetup()
@@ -214,14 +334,16 @@ End Sub
 
 'The volume descriptors from sector 16 on: ISO 9660, Joliet, El Torito, and the marks of UDF.
 Private Function ScanDescriptors() As String
-  Dim b() As Byte, i As Long, id As String, ended As Boolean, e As String
+  Dim b() As Byte, i As Long, id As String, ended As Boolean, e As String, last As Long
   m_IsoRoot = -1
   m_JolietRoot = -1
   If m_File.Size < (17@ * ISO_SECTOR) Then
-    ScanDescriptors = "This is not an ISO image: the file is too small."
+    ScanDescriptors = "This is not an ISO image or a floppy image: the file is too small."
     Exit Function
   End If
-  For i = 16 To 127
+  last = 127
+  If Not (m_Cd Is Nothing) Then last = m_Cd.DescriptorEnd
+  For i = 16 To last
     If Not m_File.ReadBytes((CCur(i) * ISO_SECTOR), ISO_SECTOR, b) Then Exit For
     id = ByteText(b, 1, 5)
     Select Case id
@@ -260,13 +382,7 @@ Private Function ScanDescriptors() As String
   m_HasJoliet = (m_JolietRoot >= 0)
   If m_HasIso Then m_HasRockRidge = IsoHasRockRidge(Me, m_IsoRoot, m_IsoBlock)
   If m_HasIso Or m_HasJoliet Or m_HasUdf Then Exit Function
-  If m_File.ReadBytes(0, 16, b) Then
-    If (b(0) = 0) And (b(1) = 255) And (b(10) = 255) And (b(11) = 0) Then
-      ScanDescriptors = "This is a raw CD image (2352 bytes per sector), not an ISO image. ISOEditor cannot open it."
-      Exit Function
-    End If
-  End If
-  ScanDescriptors = "This is not an ISO image: no ISO 9660 or UDF file system was found."
+  ScanDescriptors = "This is not an ISO image or a floppy image: no file system was found that ISOEditor can read (ISO 9660, UDF, FAT12, FAT16)."
 End Function
 
 Private Function ReadTree(ByVal Want As IsoTree) As String
@@ -317,6 +433,8 @@ Public Function HasTree(ByVal t As IsoTree) As Boolean
       HasTree = m_HasJoliet
     Case itIso9660
       HasTree = m_HasIso
+    Case itFat
+      HasTree = (m_Tree = itFat)
   End Select
 End Function
 
@@ -330,6 +448,8 @@ Public Function TreeName(ByVal t As IsoTree) As String
       TreeName = "Joliet"
     Case itIso9660
       TreeName = "ISO 9660"
+    Case itFat
+      TreeName = IIf(m_Fat.Fat16, "FAT16", "FAT12")
   End Select
 End Function
 
@@ -385,7 +505,13 @@ End Property
 
 'What to call it on the screen.
 Public Property Get Title() As String
-  If m_IsNew Then Title = "New image" Else Title = m_File.Path
+  If m_IsNew Then
+    Title = "New image"
+  ElseIf m_File.InMemory Then
+    Title = m_Name
+  Else
+    Title = m_File.Path
+  End If
 End Property
 
 Public Property Get Size() As Currency
@@ -407,6 +533,10 @@ End Property
 '"UDF 1.02 + ISO 9660 + Joliet".
 Public Property Get SystemsText() As String
   Dim s As String
+  If m_Tree = itFat Then
+    SystemsText = (TreeName(itFat) & ", " & SizeText(m_Fat.Size) & " disk")
+    Exit Property
+  End If
   If m_HasUdf Then
     s = " + UDF"
     If m_UdfRevision > 0 Then s = (s & " " & Hex$(m_UdfRevision \ 256) & "." & Right$(("0" & Hex$(m_UdfRevision And 255)), 2))
@@ -415,7 +545,59 @@ Public Property Get SystemsText() As String
   If m_HasRockRidge Then s = (s & " + Rock Ridge")
   If m_HasJoliet Then s = (s & " + Joliet")
   SystemsText = Mid$(s, 4)
+  If Not (m_Cd Is Nothing) Then SystemsText = (m_Cd.Format & ": " & SystemsText)
 End Property
+
+'A floppy image: FAT12 or FAT16.
+Public Property Get IsFat() As Boolean
+  IsFat = (m_Tree = itFat)
+End Property
+
+'How the Sectors view divides the image.
+Public Property Get SectorBytes() As Long
+  If m_Tree = itFat Then SectorBytes = m_Fat.SectorBytes Else SectorBytes = ISO_SECTOR
+End Property
+
+Friend Sub GetFat(v As FAT_VOLUME)
+  v = m_Fat
+End Sub
+
+'What the files take on the disk of a floppy image, and what it holds.
+Public Property Get FatUsed() As Currency
+  FatUsed = m_FatUsed
+End Property
+
+Public Property Get FatCapacity() As Currency
+  FatCapacity = (CCur(m_Fat.ClusterCount) * m_Fat.ClusterBytes)
+End Property
+
+'What is taken now, and after the changes. A folder that gets larger is not counted.
+Private Sub CountFat()
+  Dim i As Long, k As Long, n As Currency, c As Long
+  c = m_Fat.ClusterBytes
+  For i = 2 To (m_Fat.ClusterCount + 1)
+    If m_Fat.Table(i) <> 0 Then n = (n + 1)
+  Next i
+  If m_HasFlags Then
+    For i = 1 To (m_NodeCount - 1)
+      With m_Nodes(i)
+        If ((m_Flags(i) And FLAG_ALIVE) = 0) Or (Len(.Source) > 0) Then
+          For k = .FirstExtent To ((.FirstExtent + .ExtentCount) - 1)
+            n = (n + Int(-m_Extents(k).Length / c))
+          Next k
+        End If
+        If (m_Flags(i) And FLAG_ALIVE) <> 0 Then
+          If Len(.Source) > 0 Then
+            n = (n - Int(-.Size / c))
+          ElseIf .Added And (.Kind = nkFolder) Then
+            n = (n + 1)
+          End If
+        End If
+      End With
+    Next i
+  End If
+  m_FatUsed = (n * c)
+End Sub
 
 Public Property Get UdfRevision() As Long
   UdfRevision = m_UdfRevision
@@ -423,6 +605,16 @@ End Property
 
 Public Property Get LabelChanged() As Boolean
   LabelChanged = (StrComp(m_Label, m_FirstLabel, vbBinaryCompare) <> 0)
+End Property
+
+'Of those the ones of a CD, which are lost too when its bytes are saved as they are.
+Public Property Get CdLosses() As Collection
+  Set CdLosses = m_CdLosses
+End Property
+
+'The label's length when the image was opened: longer than others, it may stay so.
+Public Property Get FirstLabelLength() As Long
+  FirstLabelLength = Len(m_FirstLabel)
 End Property
 
 Public Property Get Losses() As Collection
@@ -440,12 +632,13 @@ End Function
 
 'The file itself is closed and opened again while a saved image takes its place; everything else stays.
 Public Sub DetachFile()
+  If m_File.InMemory Then Exit Sub
   m_DetachedPath = m_File.Path
   m_File.CloseFile
 End Sub
 
 Public Function AttachFile() As Boolean
-  If m_IsNew Then AttachFile = True Else AttachFile = (m_File.OpenFile(m_DetachedPath) = 0)
+  If m_IsNew Or m_File.InMemory Then AttachFile = True Else AttachFile = (OpenAny(m_DetachedPath) = 0)
 End Function
 
 Public Property Get BootCatalog() As Currency
@@ -938,7 +1131,13 @@ Private Sub Recount()
   Next i
   m_HasFlags = True
   m_Unsaved = (((m_Flags(0) And FLAG_MARKED) <> 0) Or (StrComp(m_Label, m_FirstLabel, vbBinaryCompare) <> 0) Or BootChanged)
-  If m_IsNew Then base = NEW_BYTES Else base = m_File.Size
+  If m_Tree = itFat Then
+    CountFat
+    m_NewSize = m_Fat.Size
+    If m_File.Size > m_NewSize Then m_NewSize = m_File.Size
+    Exit Sub
+  End If
+  If m_IsNew Then base = NEW_BYTES Else base = ImageBytes()
   For i = 0 To 1
     If Not (m_BootNew(i) Is Nothing) Then base = (base + WholeSectors(m_BootNew(i).Size))
   Next i
@@ -951,6 +1150,19 @@ Private Sub Recount()
   m_NewSize = (m_NewSize + (CCur(nodes) * perNode))
   If m_NewSize < 0 Then m_NewSize = 0
 End Sub
+
+'What the image takes as an ISO. On a CD the sound of other sessions lies between, and is not saved.
+Private Function ImageBytes() As Currency
+  Dim n As Currency
+  ImageBytes = m_File.Size
+  If m_Cd Is Nothing Then Exit Function
+  If m_CdBytes = 0 Then
+    n = 200
+    If m_HasUdf Then n = (n + ISO_SECTOR)
+    m_CdBytes = ((DataInImage(False) + NEW_BYTES) + (m_NodeCount * n))
+  End If
+  If m_CdBytes < ImageBytes Then ImageBytes = m_CdBytes
+End Function
 
 Private Function WholeSectors(ByVal Bytes As Currency) As Currency
   WholeSectors = (-Int(-(Bytes / ISO_SECTOR)) * ISO_SECTOR)
@@ -968,7 +1180,10 @@ Private Function DataInImage(ByVal OnlyKept As Boolean) As Currency
   For i = 1 To (m_NodeCount - 1)
     With m_Nodes(i)
       If (.ExtentCount > 0) And (.Kind <> nkFolder) Then
-        If OnlyKept And ((Len(.Source) > 0) Or ((m_Flags(i) And FLAG_ALIVE) = 0)) Then k = -1 Else k = 0
+        k = 0
+        If OnlyKept Then
+          If (Len(.Source) > 0) Or ((m_Flags(i) And FLAG_ALIVE) = 0) Then k = -1
+        End If
         If k = 0 Then
           For k = .FirstExtent To ((.FirstExtent + .ExtentCount) - 1)
             If (m_Extents(k).Pos >= ISO_SECTOR) And (m_Extents(k).Pos < m_File.Size) Then
@@ -1028,6 +1243,14 @@ End Sub
 
 'Part of the image as it is, into Buffer, which must already hold it.
 Friend Function ReadRegion(ByVal Position As Currency, ByVal Count As Long, Buffer() As Byte) As Boolean
+  Dim i As Long
+  If m_IsNew And (m_Tree = itFat) Then
+    For i = 0 To (Count - 1)
+      If (Position + i) <= UBound(m_Blank) Then Buffer(i) = m_Blank(CLng(Position) + i) Else Buffer(i) = 0
+    Next i
+    ReadRegion = True
+    Exit Function
+  End If
   ReadRegion = m_File.ReadInto(Position, Count, Buffer, 0)
 End Function
 

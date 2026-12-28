@@ -43,6 +43,7 @@ Private Const COPY_BLOCK As Long = 1048576
 Private Const SHORT_CHARS As String = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789$%'-_@~`!(){}^#&"
 
 Private Declare Function SystemTimeToTzSpecificLocalTime Lib "kernel32" (ByVal lpTimeZone As Long, lpUniversalTime As SYSTEMTIME, lpLocalTime As SYSTEMTIME) As Long
+Private Declare Function TzSpecificLocalTimeToSystemTime Lib "kernel32" (ByVal lpTimeZone As Long, lpLocalTime As SYSTEMTIME, lpUniversalTime As SYSTEMTIME) As Long
 Private Declare Sub CopyMemory Lib "kernel32" Alias "RtlMoveMemory" (Destination As Any, Source As Any, ByVal Length As Long)
 
 Private m_Place() As FAT_PLACE
@@ -164,11 +165,18 @@ End Function
 
 'Gives an item its short name. False when its folder has a file of that name already.
 Private Function PlaceName(Item As FAT_ITEM, ByVal Index As Long, Names As Collection) As Boolean
-  Dim stem As String, ext As String, p As Long, n As Long, s As String, tail As String
   Item.Name = SafeFileName(Item.Name)
-  If Not Fresh(Names, ("L" & CStr(Item.Parent) & "|" & NameKey(Item.Name))) Then Exit Function
-  PlaceName = True
-  s = UCase$(Item.Name)
+  PlaceName = FatShortName(Item.Name, CStr(Item.Parent), Names, m_Place(Index).ShortName, m_Place(Index).LongEntries)
+End Function
+
+'The short name for Name (11 characters) and how many entries a long one takes besides (0 = none is needed). Names
+'holds those there are, with Folder before each. False when the folder has a file of that name already.
+Public Function FatShortName(ByVal Name As String, ByVal Folder As String, Names As Collection, Short As String, LongEntries As Long) As Boolean
+  Dim stem As String, ext As String, p As Long, p2 As Long, n As Long, s As String, tail As String
+  LongEntries = 0
+  If Not Fresh(Names, ("L" & Folder & "|" & NameKey(Name))) Then Exit Function
+  FatShortName = True
+  s = UCase$(Name)
   p = InStrRev(s, ".")
   If p > 0 Then
     stem = Left$(s, (p - 1))
@@ -178,9 +186,9 @@ Private Function PlaceName(Item As FAT_ITEM, ByVal Index As Long, Names As Colle
   End If
   If (Len(stem) >= 1) And (Len(stem) <= 8) And (Len(ext) <= 3) And ((p = 0) Or (Len(ext) > 0)) Then
     If (CleanShort(stem) = stem) And (CleanShort(ext) = ext) Then
-      If Fresh(Names, ("S" & CStr(Item.Parent) & "|" & stem & "." & ext)) Then
-        m_Place(Index).ShortName = Padded(stem, ext)
-        If s <> Item.Name Then m_Place(Index).LongEntries = LongCount(Item.Name)
+      If Fresh(Names, ("S" & Folder & "|" & stem & "." & ext)) Then
+        Short = Padded(stem, ext)
+        If s <> Name Then LongEntries = LongCount(Name)
         Exit Function
       End If
     End If
@@ -190,12 +198,26 @@ Private Function PlaceName(Item As FAT_ITEM, ByVal Index As Long, Names As Colle
   If Len(stem) = 0 Then stem = "_"
   Do
     n = (n + 1)
-    tail = ("~" & CStr(n))
+    If n = 5 Then
+      'Many names that start alike: four digits made from the whole name keep the search short.
+      p = 0
+      For p2 = 1 To Len(Name)
+        p = (((p * 31) + (AscW(Mid$(Name, p2, 1)) And &HFFFF&)) And &HFFFF&)
+      Next p2
+      stem = (Left$(stem, 2) & Right$(("000" & Hex$(p)), 4))
+    End If
+    tail = ("~" & CStr(IIf(n < 5, n, (n - 4))))
     s = (Left$(stem, (8 - Len(tail))) & tail)
-  Loop Until Fresh(Names, ("S" & CStr(Item.Parent) & "|" & s & "." & ext))
-  m_Place(Index).ShortName = Padded(s, ext)
-  m_Place(Index).LongEntries = LongCount(Item.Name)
+  Loop Until Fresh(Names, ("S" & Folder & "|" & s & "." & ext))
+  Short = Padded(s, ext)
+  LongEntries = LongCount(Name)
 End Function
+
+'A short name that is in the folder already; "README  TXT" and the long one.
+Public Sub FatKnownName(ByVal Name As String, ByVal Short As String, ByVal Folder As String, Names As Collection)
+  Call Fresh(Names, ("L" & Folder & "|" & NameKey(Name)))
+  Call Fresh(Names, ("S" & Folder & "|" & RTrim$(Left$(Short, 8)) & "." & RTrim$(Mid$(Short, 9, 3))))
+End Sub
 
 Private Function Fresh(Names As Collection, Key As String) As Boolean
   On Error Resume Next
@@ -227,7 +249,7 @@ Private Function ClusterPos(ByVal Cluster As Long) As Long
 End Function
 
 Private Sub WriteBootSector(b() As Byte, ByVal Fat16 As Boolean)
-  Dim n As Long, t As Double
+  Dim n As Long
   n = (m_SizeMiB * 2048&)
   b(0) = &HEB
   b(1) = &H3C
@@ -245,9 +267,7 @@ Private Sub WriteBootSector(b() As Byte, ByVal Fat16 As Boolean)
   PutU16 b, 26, 255
   b(36) = &H80
   b(38) = &H29
-  'The serial number, from the date and time.
-  t = CDbl(UtcNow())
-  PutU32 b, 39, Int((t - Int(t / 40000) * 40000) * 86400)
+  PutU32 b, 39, FatSerial()
   PutBytes b, 43, "NO NAME    "
   PutBytes b, 54, IIf(Fat16, "FAT16   ", "FAT12   ")
   'A PC with a BIOS that starts this waits here.
@@ -256,6 +276,13 @@ Private Sub WriteBootSector(b() As Byte, ByVal Fat16 As Boolean)
   b(510) = &H55
   b(511) = &HAA
 End Sub
+
+'A serial number for a new volume, from the date and time.
+Public Function FatSerial() As Currency
+  Dim t As Double
+  t = CDbl(UtcNow())
+  FatSerial = Int((t - Int(t / 40000) * 40000) * 86400)
+End Function
 
 Private Sub SetFat(b() As Byte, ByVal Fat16 As Boolean, ByVal Cluster As Long, ByVal Value As Long)
   Dim p As Long
@@ -286,11 +313,15 @@ Private Function NextEntry(ByVal Folder As Long) As Long
 End Function
 
 Private Sub WriteEntry(b() As Byte, ByVal Folder As Long, ByVal ShortName As String, ByVal Attributes As Long, ByVal Cluster As Long, ByVal Size As Currency, Item As FAT_ITEM)
-  Dim p As Long, d As Long, t As Long
-  p = NextEntry(Folder)
+  PutFatEntry b, NextEntry(Folder), ShortName, Attributes, Cluster, Size, Item.HasDate, Item.Modified
+End Sub
+
+'One entry of a folder at byte p.
+Public Sub PutFatEntry(b() As Byte, ByVal p As Long, ByVal ShortName As String, ByVal Attributes As Long, ByVal Cluster As Long, ByVal Size As Currency, ByVal HasDate As Boolean, ByVal Modified As Date)
+  Dim d As Long, t As Long
   PutBytes b, p, ShortName
   b(p + 11) = Attributes
-  FatDate IIf(Item.HasDate, Item.Modified, UtcNow()), d, t
+  FatDate IIf(HasDate, Modified, UtcNow()), d, t
   PutU16 b, (p + 14), t
   PutU16 b, (p + 16), d
   PutU16 b, (p + 18), d
@@ -302,38 +333,35 @@ End Sub
 
 'The entries of the long name stand before the short one, the last part first.
 Private Sub WriteLongName(b() As Byte, ByVal Folder As Long, ByVal Name As String, ByVal Index As Long)
-  Dim i As Long, k As Long, p As Long, c As Long, sum As Long, at As Long
-  For i = 1 To 11
-    sum = ((((sum And 1) * 128) + (sum \ 2) + Asc(Mid$(m_Place(Index).ShortName, i, 1))) And 255)
-  Next i
+  Dim i As Long
   For i = m_Place(Index).LongEntries To 1 Step -1
-    p = NextEntry(Folder)
-    b(p) = (i Or IIf(i = m_Place(Index).LongEntries, 64, 0))
-    b(p + 11) = 15
-    b(p + 13) = sum
-    For k = 0 To 12
-      at = (((i - 1) * 13) + k + 1)
-      If at <= Len(Name) Then
-        c = (AscW(Mid$(Name, at, 1)) And &HFFFF&)
-      ElseIf at = (Len(Name) + 1) Then
-        c = 0
-      Else
-        c = &HFFFF&
-      End If
-      Select Case k
-        Case Is < 5
-          PutU16 b, (p + 1 + (k * 2)), c
-        Case Is < 11
-          PutU16 b, (p + 14 + ((k - 5) * 2)), c
-        Case Else
-          PutU16 b, (p + 28 + ((k - 11) * 2)), c
-      End Select
-    Next k
+    PutFatLong b, NextEntry(Folder), Name, m_Place(Index).ShortName, i, m_Place(Index).LongEntries
   Next i
 End Sub
 
+'Entry Number of the Count that hold a long name, at byte p.
+Public Sub PutFatLong(b() As Byte, ByVal p As Long, ByVal Name As String, ByVal ShortName As String, ByVal Number As Long, ByVal Count As Long)
+  Dim k As Long, c As Long, sum As Long, at As Long, s(0 To 10) As Byte
+  PutBytes s, 0, ShortName
+  sum = FatNameSum(s, 0)
+  b(p) = (Number Or IIf(Number = Count, 64, 0))
+  b(p + 11) = 15
+  b(p + 13) = sum
+  For k = 0 To 12
+    at = (((Number - 1) * 13) + k + 1)
+    If at <= Len(Name) Then
+      c = (AscW(Mid$(Name, at, 1)) And &HFFFF&)
+    ElseIf at = (Len(Name) + 1) Then
+      c = 0
+    Else
+      c = &HFFFF&
+    End If
+    PutU16 b, (p + LongCharAt(k)), c
+  Next k
+End Sub
+
 'FAT has local time from 1980 to 2107, in steps of two seconds.
-Private Sub FatDate(ByVal Utc As Date, DatePart As Long, TimePart As Long)
+Public Sub FatDate(ByVal Utc As Date, DatePart As Long, TimePart As Long)
   Dim u As SYSTEMTIME, t As SYSTEMTIME
   If (Year(Utc) < 1980) Or (Year(Utc) > 2106) Then Utc = UtcNow()
   u.wYear = Year(Utc)
@@ -347,6 +375,21 @@ Private Sub FatDate(ByVal Utc As Date, DatePart As Long, TimePart As Long)
   DatePart = (((CLng(t.wYear) - 1980) * 512) + (t.wMonth * 32&) + t.wDay)
   TimePart = ((t.wHour * 2048&) + (t.wMinute * 32&) + (t.wSecond \ 2))
 End Sub
+
+'And back. False when it is no date.
+Public Function FatToUtc(ByVal DatePart As Long, ByVal TimePart As Long, Result As Date) As Boolean
+  Dim t As SYSTEMTIME, u As SYSTEMTIME, d As Date
+  If Not MakeDate(((DatePart \ 512) + 1980), ((DatePart \ 32) And 15), (DatePart And 31), (TimePart \ 2048), ((TimePart \ 32) And 63), ((TimePart And 31) * 2), 0, d) Then Exit Function
+  t.wYear = Year(d)
+  t.wMonth = Month(d)
+  t.wDay = Day(d)
+  t.wHour = Hour(d)
+  t.wMinute = Minute(d)
+  t.wSecond = Second(d)
+  If TzSpecificLocalTimeToSystemTime(0&, t, u) = 0 Then u = t
+  Result = (DateSerial(u.wYear, u.wMonth, u.wDay) + TimeSerial(u.wHour, u.wMinute, u.wSecond))
+  FatToUtc = True
+End Function
 
 Private Function CopyData(b() As Byte, ByVal At As Long, Item As FAT_ITEM, Image As IsoImage) As Boolean
   Dim f As IsoFile, pos As Currency, n As Long, t() As Byte

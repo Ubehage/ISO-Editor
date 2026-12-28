@@ -11,6 +11,7 @@ Public Enum IsoTree
   itRockRidge = 2
   itJoliet = 3
   itIso9660 = 4
+  itFat = 5       'a floppy image
 End Enum
 
 Public Enum IsoNodeKind

@@ -27,7 +27,7 @@ Public Function FixBytes(Reader As SectorReader, ByVal Pos As Currency, ByVal Le
   p = Pos
   Do While p < finish
     StructAt p, place
-    after = (Int(p / ISO_SECTOR) + 1) * ISO_SECTOR
+    after = (Int(p / m_Reader.SectorSize) + 1) * Reader.SectorSize
     'Every structure starts its own list: a checksum is made only from bytes near it.
     m_Count = 1
     m_From(0) = p
@@ -46,7 +46,7 @@ Public Function FixBytes(Reader As SectorReader, ByVal Pos As Currency, ByVal Le
         FixAt p
         If ((info.Start + info.Length) > p) And ((info.Start + info.Length) < after) Then after = (info.Start + info.Length)
         'A small folder may lie in its own file entry, which has a checksum over it.
-        FixAt (Int(p / ISO_SECTOR) * ISO_SECTOR)
+        FixAt (Int(p / m_Reader.SectorSize) * Reader.SectorSize)
       Case skGptEntry
         m_To(0) = finish
         FixAt StructGptHeader(place.Index)
@@ -159,7 +159,7 @@ Public Function WriteBytes(Reader As SectorReader, ByVal Path As String, Progres
   End If
   On Error GoTo Failed
   Do While at < Reader.SectorCount
-    If Not Progress.Report((at * ISO_SECTOR), (Reader.Size * 2), "Copying the image") Then
+    If Not Progress.Report((at * Reader.SectorSize), (Reader.Size * 2), "Copying the image") Then
       s = "-"
       Exit Do
     End If
@@ -173,8 +173,8 @@ Public Function WriteBytes(Reader As SectorReader, ByVal Path As String, Progres
     Next i
     If Len(s) > 0 Then Exit Do
     'The last sector may be a part of one.
-    count = (n * ISO_SECTOR)
-    If ((at * ISO_SECTOR) + count) > Reader.Size Then count = CLng(Reader.Size - (at * ISO_SECTOR))
+    count = (n * Reader.SectorSize)
+    If ((at * Reader.SectorSize) + count) > Reader.Size Then count = CLng(Reader.Size - (at * Reader.SectorSize))
     If Not OutWrite(b, count) Then
       s = ErrorText(OutError)
       Exit Do
@@ -205,7 +205,7 @@ Public Function CheckBytes(Image As IsoImage, Reader As SectorReader, ByVal Path
     Exit Function
   End If
   If f.Size <> Image.Size Then CheckBytes = "The size is wrong."
-  n = (BLOCK_SECTORS * ISO_SECTOR)
+  n = (BLOCK_SECTORS * Reader.SectorSize)
   ReDim old(0 To (n - 1))
   ReDim new2(0 To (n - 1))
   Do While (at < Image.Size) And (Len(CheckBytes) = 0)
@@ -237,8 +237,8 @@ End Function
 
 Private Function IsChange(Reader As SectorReader, ByVal Pos As Currency, ByVal Value As Byte) As Boolean
   Dim i As Long, old() As Byte, cur() As Byte
-  i = Reader.EditIndex(Int(Pos / ISO_SECTOR))
+  i = Reader.EditIndex(Int(Pos / Reader.SectorSize))
   If i < 0 Then Exit Function
   Reader.GetEdit i, old, cur
-  IsChange = (cur(CLng(Pos - (Int(Pos / ISO_SECTOR) * ISO_SECTOR))) = Value)
+  IsChange = (cur(CLng(Pos - (Int(Pos / Reader.SectorSize) * Reader.SectorSize))) = Value)
 End Function
